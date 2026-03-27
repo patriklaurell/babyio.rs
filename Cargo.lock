@@ -185,6 +185,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8"
 
 [[package]]
+name = "babyio"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "futures",
+ "iroh",
+ "iroh-ping",
+ "iroh-tickets",
+ "n0-error",
+ "n0-future",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "backon"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2155,25 +2174,6 @@ name = "opaque-debug"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
-
-[[package]]
-name = "p2p-baby-monitor"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "futures",
- "iroh",
- "iroh-ping",
- "iroh-tickets",
- "n0-error",
- "n0-future",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-util",
-]
 
 [[package]]
 name = "papaya"

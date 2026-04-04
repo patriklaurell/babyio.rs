@@ -1,5 +1,6 @@
-use babyio::network::Error;
+use anyhow::anyhow;
 use clap::{Parser, Subcommand};
+use thiserror::Error;
 
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
@@ -15,12 +16,16 @@ enum Commands {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<(), Error> {
+async fn main() -> anyhow::Result<(), anyhow::Error> {
     let cli = Cli::parse();
 
     match &cli.command {
-        Commands::Talk => babyio::network::talker::broadcast_loop().await?,
-        Commands::Listen { talker } => babyio::network::listener::listener_loop(talker).await?,
+        Commands::Talk => babyio::broadcaster::broadcast_loop()
+            .await
+            .map_err(|e| anyhow!("broadcaster error : {:?}", e))?,
+        Commands::Listen { talker } => babyio::listener::listener_loop(talker)
+            .await
+            .map_err(|e| anyhow!("listener error : {:?}", e))?,
     }
 
     Ok(())

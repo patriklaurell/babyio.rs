@@ -1,6 +1,5 @@
 use anyhow::anyhow;
 use clap::{Parser, Subcommand};
-use thiserror::Error;
 
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
@@ -17,6 +16,8 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<(), anyhow::Error> {
+    env_logger::init();
+
     let cli = Cli::parse();
 
     match &cli.command {

@@ -1,3 +1,5 @@
+use std::{sync::Arc, time::Duration};
+
 use cpal::{
     InputCallbackInfo, SampleFormat,
     traits::{DeviceTrait, HostTrait, StreamTrait},
@@ -5,10 +7,14 @@ use cpal::{
 use futures::StreamExt;
 use iroh::{Endpoint, endpoint::presets, protocol::Router};
 use iroh_tickets::endpoint::EndpointTicket;
-use tokio::sync::mpsc;
+use rtrb::PushError;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::codec::{FramedRead, LengthDelimitedCodec};
 
-use crate::{ALPN, broadcaster::audio_actor::AudioActorMsg};
+use crate::{
+    ALPN,
+    broadcaster::audio_actor::{AudioActorMsg, AudioEncodingParams, OPUS_FRAME_LEN},
+};
 
 pub mod error {
     use std::string::FromUtf8Error;
@@ -16,6 +22,7 @@ pub mod error {
     use cpal::{BuildStreamError, DefaultStreamConfigError, PlayStreamError};
     use iroh::endpoint::{BindError, ConnectError, ConnectionError, SendDatagramError, WriteError};
     use iroh_tickets::ParseError;
+    use rtrb::PopError;
     use thiserror::Error;
     use tokio::sync::mpsc::error::SendError;
     use tokio_util::codec::LinesCodecError;
@@ -49,10 +56,16 @@ pub mod error {
         PlayStreamError(#[from] PlayStreamError),
         #[error("Build stream error")]
         BuildStreamError(#[from] BuildStreamError),
-        #[error("Opus error")]
+        #[error("Opus error: {0}")]
         OpusError(#[from] opus::Error),
         #[error("Send datagram error")]
         SendDatagramError(#[from] SendDatagramError),
+        #[error("Pop error")]
+        PopError(#[from] PopError),
+        #[error("Postcard error")]
+        PostcardError(#[from] postcard::Error),
+        #[error("Generic: {0}")]
+        Generic(String),
     }
 }
 
@@ -66,6 +79,8 @@ pub mod network {
     use tokio::sync::mpsc;
     use tokio_util::codec::{FramedWrite, LinesCodec};
 
+    use crate::broadcaster::audio_actor::AudioEncodingParams;
+
     #[derive(Debug)]
     pub(crate) struct NetworkProtocolHandler {
         pub tx: mpsc::Sender<NetworkActorMsg>,
@@ -74,15 +89,24 @@ pub mod network {
     pub(crate) struct NetworkActor {
         peers: Vec<Peer>,
         rx: mpsc::Receiver<NetworkActorMsg>,
+        audio_encoding_params: AudioEncodingParams,
     }
 
+    #[derive(Debug)]
     struct Peer {
         conn: Connection,
     }
 
     impl NetworkActor {
-        pub fn new(rx: mpsc::Receiver<NetworkActorMsg>) -> Self {
-            Self { rx, peers: vec![] }
+        pub fn new(
+            rx: mpsc::Receiver<NetworkActorMsg>,
+            audio_encoding_params: AudioEncodingParams,
+        ) -> Self {
+            Self {
+                rx,
+                peers: vec![],
+                audio_encoding_params,
+            }
         }
     }
     pub enum NetworkActorMsg {
@@ -96,6 +120,10 @@ pub mod network {
             conn: Connection,
         ) -> Result<(), super::error::Error> {
             println!("handling connection request");
+
+            // Send the audio encoding params to the listener
+            let audio_params_bytes = postcard::to_allocvec(&self.audio_encoding_params)?;
+            conn.send_datagram(audio_params_bytes.into())?;
 
             self.peers.push(Peer { conn });
 
@@ -114,10 +142,14 @@ pub mod network {
             while let Some(msg) = self.rx.recv().await {
                 match msg {
                     NetworkActorMsg::HandleConnection(conn) => {
-                        self.handle_new_connection(conn).await?; // TODO: don't await here
+                        if let Err(e) = self.handle_new_connection(conn).await {
+                            log::error!("failed to handle connection: {e:?}");
+                        }
                     }
                     NetworkActorMsg::BroadcastFrame(line) => {
-                        self.broadcast_frame(line).await?;
+                        if let Err(e) = self.broadcast_frame(line).await {
+                            log::error!("failed to broadcast frame: {e:?}");
+                        }
                     }
                 }
             }
@@ -148,78 +180,141 @@ pub mod network {
 }
 
 pub mod audio_actor {
+    use std::{sync::Arc, time::Duration};
+
     use cpal::StreamConfig;
+    use log::debug;
     use opus::Channels;
-    use tokio::sync::mpsc::{self, error::TrySendError};
+    use serde::{Deserialize, Serialize};
+    use tokio::sync::{
+        Notify,
+        mpsc::{self, error::TrySendError},
+    };
+
+    use crate::broadcaster::network::NetworkActorMsg;
 
     pub enum AudioActorMsg {
         RawPCMInput(Vec<f32>),
     }
 
     // Opus frame length in milliseconds
-    const OPUS_FRAME_LEN: u8 = 20;
+    pub const OPUS_FRAME_LEN: u8 = 20;
 
-    pub async fn process_msgs(
-        mut rx: mpsc::Receiver<AudioActorMsg>,
-        network_actor_tx: mpsc::Sender<super::network::NetworkActorMsg>,
-        &StreamConfig {
-            sample_rate,
-            channels,
-            ..
-        }: &StreamConfig,
+    #[derive(Clone, Serialize, Deserialize, Debug)]
+    pub struct AudioEncodingParams {
+        pub sample_rate: u32,
+        pub channels: u16,
+        pub opus_frame_len: Duration,
+    }
+
+    impl AudioEncodingParams {
+        pub fn pcm_samples_per_frame(&self) -> usize {
+            (self.sample_rate * self.channels as u32 * self.opus_frame_len.as_millis() as u32 / 1000)
+                as usize
+        }
+    }
+
+    impl TryFrom<&AudioEncodingParams> for opus::Decoder {
+        type Error = String;
+
+        fn try_from(value: &AudioEncodingParams) -> Result<Self, Self::Error> {
+            let channels = match value.channels {
+                1 => opus::Channels::Mono,
+                2 => opus::Channels::Stereo,
+                _ => return Err("unsupported channel count".to_string()),
+            };
+
+            Ok(opus::Decoder::new(value.sample_rate, channels).map_err(|e| format!("{:?}", e))?)
+        }
+    }
+
+    impl TryFrom<&AudioEncodingParams> for opus::Encoder {
+        type Error = String;
+
+        fn try_from(value: &AudioEncodingParams) -> Result<Self, Self::Error> {
+            let channels = match value.channels {
+                1 => opus::Channels::Mono,
+                2 => opus::Channels::Stereo,
+                _ => return Err("unsupported channel count".to_string()),
+            };
+
+            Ok(
+                opus::Encoder::new(value.sample_rate, channels, opus::Application::Voip)
+                    .map_err(|e| format!("{:?}", e))?,
+            )
+        }
+    }
+
+    pub async fn encode_opus_frames(
+        mut cons: rtrb::Consumer<f32>,
+        tx: mpsc::Sender<NetworkActorMsg>,
+        notifier: Arc<Notify>,
+        audio_encoding_params: &AudioEncodingParams,
     ) -> Result<(), super::error::Error> {
-        let mut pcm_buffer = vec![];
-        while let Some(msg) = rx.recv().await {
-            match msg {
-                AudioActorMsg::RawPCMInput(pcm_frames) => {
-                    pcm_buffer.extend(pcm_frames);
+        println!("hat");
+        // Setup Opus encoder
+        println!("audio_encoding_params = {:?}", audio_encoding_params);
+        let mut encoder = opus::Encoder::try_from(audio_encoding_params)
+            .map_err(|e| super::error::Error::Generic(e))?;
+        println!("cat");
 
-                    // TODO: fix casting to usize. could panic on machines with usize < u32. Do they exist ?
-                    let samples_per_opus_frame =
-                        (sample_rate * channels as u32 / OPUS_FRAME_LEN as u32) as usize;
+        // TODO: fix casting to usize. could panic on machines with usize < u32. Do they exist ?
+        let samples_per_opus_frame = audio_encoding_params.pcm_samples_per_frame();
+        println!("samples_per_opus_frame = {}", samples_per_opus_frame);
 
-                    let channels = match channels {
-                        1 => Channels::Mono,
-                        2 => Channels::Stereo,
-                        x => panic!("unsupported number of input channels: {}", x),
-                    };
+        let mut frame_seq_nr = 0u16;
+        loop {
+            debug!("awaiting notification");
+            notifier.notified().await;
+            debug!("notification received");
+            debug!("{}, {}", cons.slots(), samples_per_opus_frame);
 
-                    let mut encoder =
-                        opus::Encoder::new(sample_rate, channels, opus::Application::Voip)?;
-
-                    while pcm_buffer.len() > samples_per_opus_frame {
-                        let frame: Vec<f32> =
-                            pcm_buffer.drain(..samples_per_opus_frame.clone()).collect();
-                        let mut encoded_frame = vec![];
-                        let n_encoded_bytes =
-                            encoder.encode_float(&frame, encoded_frame.as_mut_slice())?;
-                        println!("encoded {} bytes into opus frame", n_encoded_bytes);
-
-                        // Broadcast the encoded Opus frame to the listeners. If the network actor message
-                        // queue is full we just drop the frame and move on to processing the next audio.
-                        // There is no need to keep a backpressure of old audio since we are only interested
-                        // in live audio feed.
-                        match network_actor_tx.try_send(
-                            crate::broadcaster::network::NetworkActorMsg::BroadcastFrame(
-                                encoded_frame,
-                            ),
-                        ) {
-                            Ok(_) => {}
-                            Err(TrySendError::Full(_)) => {
-                                // TODO: add logging
-                                println!(
-                                    "Failed to broadcast audio frame. Network actor channel is full."
-                                );
-                            }
-                            Err(TrySendError::Closed(_)) => {
-                                // TODO: properly handle re-establishing channel
-                            }
-                        };
-                    }
+            // TODO: dont hard code ring buf capacity
+            while cons.slots() > samples_per_opus_frame {
+                let mut frame = Vec::with_capacity(samples_per_opus_frame);
+                for i in 0..samples_per_opus_frame {
+                    frame.push(cons.pop()?);
                 }
+                debug!(
+                    "popped {} samples from ring rub. encoding...",
+                    samples_per_opus_frame
+                );
+
+                // Opus encode the PCM samples into a frame. Preallocate 4kB array for encoder to write to
+                // TODO: smaller preallocate. way over kill atm
+                let mut opus_encoded_frame = vec![0u8; 4000];
+                let n_encoded_bytes = encoder
+                    .encode_float(frame.as_mut_slice(), opus_encoded_frame.as_mut_slice())?;
+
+                // Truncate the frame. QUIC datagram must not exceed ~1kB
+                opus_encoded_frame.truncate(n_encoded_bytes);
+                debug!("encoded {} bytes into opus frame", n_encoded_bytes);
+
+                // TODO: properly test wrapping around of sequence number
+                let mut packet = Vec::with_capacity(2 + opus_encoded_frame.len());
+                packet.extend_from_slice(&frame_seq_nr.to_be_bytes());
+                packet.extend_from_slice(&opus_encoded_frame);
+
+                frame_seq_nr = frame_seq_nr.wrapping_add(1);
+
+                // We don't spawn a task here. Spawning would result in the tokio task spawning straight away
+                // and if the channel is full it would be blocked. This means that with backpressure we might
+                // end up spawning a lot of frames and falling further and further behind. That would consume
+                // unbounded memory and we would send outdated frames instead of live frames. For this reason
+                // we use try_send and just drop the frame if the channel is full.
+                match tx.try_send(NetworkActorMsg::BroadcastFrame(packet)) {
+                    Ok(_) => {
+                        debug!("Successfully sent BroadcastFrame message to network actor");
+                    }
+                    Err(TrySendError::Full(_)) => {
+                        debug!("Network actor message queue is full. Dropping frame.")
+                    }
+                    Err(TrySendError::Closed(_)) => {
+                        panic!("Network actor channel closed!")
+                    }
+                };
             }
         }
-        Ok(())
     }
 }
 
@@ -235,28 +330,36 @@ pub async fn broadcast_loop() -> Result<(), error::Error> {
 
     let (audio_actor_tx, audio_actor_rx) = mpsc::channel::<AudioActorMsg>(32);
 
-    // Setup the input stream with a callback that populates the audio actor
+    let (mut pcm_buf_prod, pcm_buf_cons) = rtrb::RingBuffer::new(48000);
+
+    let notification_sender = Arc::new(Notify::new());
+    let notification_listener = Arc::clone(&notification_sender);
+
+    // Setup the input stream with a callback that populates the shared ring buffer
     let stream = match sample_format {
         SampleFormat::F32 => device.build_input_stream(
             &config.clone().into(),
-            move |data: &[f32], _info: &InputCallbackInfo| match audio_actor_tx
-                .try_send(AudioActorMsg::RawPCMInput(data.to_vec()))
-            {
-                Ok(_) => {
-                    println!("sent {} PCM frames to tokio channel", data.len());
+            move |data: &[f32], _info: &InputCallbackInfo| {
+                let mut dropped = 0;
+                for sample in data {
+                    match pcm_buf_prod.push(*sample) {
+                        Ok(_) => {}
+                        Err(PushError::Full(_)) => {
+                            dropped += 1;
+                        }
+                    };
                 }
-                // TODO: granular error handling
-                Err(e) => {
-                    println!("failed to send audio data over tokio channel: {:?}", e);
-                }
+                // println!("dropped {} samples", dropped);
+
+                // TODO: Only notify when we have pushed enough framed to build one Opus frame
+                // println!("sending notification to encoder");
+                notification_sender.notify_one();
             },
             |e| panic!("input stream error : {:?}", e),
             None,
         )?,
         _ => panic!("unsupported sample format"),
     };
-
-    stream.play()?;
 
     println!("Finished audio input stream setup.");
 
@@ -276,7 +379,12 @@ pub async fn broadcast_loop() -> Result<(), error::Error> {
         .accept(ALPN, protocol_handler)
         .spawn();
 
-    let mut network_actor = network::NetworkActor::new(network_actor_rx);
+    let audio_encoding_params = AudioEncodingParams {
+        sample_rate: config.sample_rate(),
+        channels: config.channels(),
+        opus_frame_len: Duration::from_millis(OPUS_FRAME_LEN as u64),
+    };
+    let mut network_actor = network::NetworkActor::new(network_actor_rx, audio_encoding_params.clone());
 
     // Spawn a tokio task to process the network actor inbox
     tokio::spawn(async move {
@@ -285,12 +393,23 @@ pub async fn broadcast_loop() -> Result<(), error::Error> {
         Ok::<(), error::Error>(())
     });
 
-    // Spawn a tokio task to process the audio actor inbox
-    tokio::spawn(async move {
-        audio_actor::process_msgs(audio_actor_rx, network_actor_tx, &config.into()).await?;
+    // Spawn a task to encode frames from the shared ring buffer
+    let tx = network_actor_tx.clone();
+    let opus_encode_handle = tokio::spawn(async move {
+        audio_actor::encode_opus_frames(pcm_buf_cons, tx, notification_listener, &audio_encoding_params)
+            .await?;
 
         Ok::<(), error::Error>(())
     });
+
+    // Start listening to the CPAL input stream
+    stream.play()?;
+
+    match opus_encode_handle.await {
+        Ok(Ok(())) => {}                           // task succeeded
+        Ok(Err(e)) => println!("task error: {e}"), // task error
+        Err(e) => println!("task panicked: {e}"),  // JoinError
+    }
 
     tokio::signal::ctrl_c().await?;
 

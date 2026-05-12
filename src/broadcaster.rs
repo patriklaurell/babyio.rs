@@ -1,4 +1,5 @@
-use std::{sync::Arc, time::Duration};
+use core::fmt;
+use std::{fmt::Display, sync::Arc, time::Duration};
 
 use cpal::{
     InputCallbackInfo, SampleFormat,
@@ -200,17 +201,38 @@ pub mod audio_actor {
     // Opus frame length in milliseconds
     pub const OPUS_FRAME_LEN: u8 = 20;
 
+    #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+    pub enum AudioSampleFormat {
+        F32,
+        I16,
+        U16,
+    }
+
+    impl TryFrom<cpal::SampleFormat> for AudioSampleFormat {
+        type Error = anyhow::Error;
+
+        fn try_from(value: cpal::SampleFormat) -> Result<Self, Self::Error> {
+            match value {
+                cpal::SampleFormat::F32 => Ok(Self::F32),
+                cpal::SampleFormat::I16 => Ok(Self::I16),
+                cpal::SampleFormat::U16 => Ok(Self::U16),
+                other => anyhow::bail!("unsupported sample format: {other:?}"),
+            }
+        }
+    }
+
     #[derive(Clone, Serialize, Deserialize, Debug)]
     pub struct AudioEncodingParams {
         pub sample_rate: u32,
+        pub sample_format: AudioSampleFormat,
         pub channels: u16,
         pub opus_frame_len: Duration,
     }
 
     impl AudioEncodingParams {
         pub fn pcm_samples_per_frame(&self) -> usize {
-            (self.sample_rate * self.channels as u32 * self.opus_frame_len.as_millis() as u32 / 1000)
-                as usize
+            (self.sample_rate * self.channels as u32 * self.opus_frame_len.as_millis() as u32
+                / 1000) as usize
         }
     }
 
@@ -318,15 +340,85 @@ pub mod audio_actor {
     }
 }
 
-pub async fn broadcast_loop() -> Result<(), error::Error> {
+struct DeviceSelectorItem {
+    device: cpal::Device,
+    config: cpal::SupportedStreamConfig,
+}
+
+impl DeviceSelectorItem {
+    fn new(device: cpal::Device, config: cpal::SupportedStreamConfig) -> Self {
+        Self { device, config }
+    }
+}
+
+impl Display for DeviceSelectorItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} - {:?}",
+            self.device.description().map_err(|_| std::fmt::Error)?,
+            self.config
+        )
+    }
+}
+
+fn select_supported_config(device: &cpal::Device) -> Option<cpal::SupportedStreamConfig> {
+    let span =
+        tracing::info_span!("select_supported_config", device = ?device.description().ok()?.name());
+    let _guard = span.enter();
+    for cr in device.supported_input_configs().ok()? {
+        if cr.sample_format() == SampleFormat::F32
+            && cr.channels() == 1
+            && cr.max_sample_rate() >= 48_000
+            && cr.min_sample_rate() <= 48_000
+        {
+            return Some(cr.with_sample_rate(48_000));
+        } else {
+            tracing::warn!(config = ?cr, "Incompatible config");
+        }
+    }
+    None
+}
+
+pub async fn broadcast_loop() -> anyhow::Result<()> {
+    let span = tracing::info_span!("broadcast_loop");
+    let _guard = span.enter();
+
     // Create CPAL input device for reading microphone
     let host = cpal::default_host();
-    let device = host
-        .default_input_device()
-        .expect("no input device available");
-    let config = device.default_input_config()?;
+
+    let device_descriptions = host
+        .input_devices()?
+        .map(|d| d.description())
+        .collect::<Result<Vec<_>, _>>();
+    tracing::info!(available_input_devices = ?device_descriptions);
+
+    let default_input =host.default_input_device().unwrap();
+    tracing::info!(default_input_device = ?default_input.description()?);
+
+    tracing::info!(default_input_config = ?default_input.default_input_config()?);
+
+    // List input devices for user to choose
+    // TODO: filter non compatible devices
+    let device_descriptions = host
+        .input_devices()?
+        .filter_map(|d| match select_supported_config(&d) {
+            Some(c) => Some(DeviceSelectorItem::new(d, c)),
+            None => {
+                tracing::warn!(device = ?d.description().unwrap(), "No compatible config found for device.");
+                None
+            }
+        })
+        .collect();
+
+    let device_selector_item =
+        inquire::Select::new("Choose an input device:", device_descriptions).prompt()?;
+
+    let device = device_selector_item.device;
+    let config = device_selector_item.config;
+    println!("Using: {} with config {:?}", device.description()?, config);
+
     let sample_format = config.sample_format();
-    println!("Stream config: {:?}", config);
 
     let (audio_actor_tx, audio_actor_rx) = mpsc::channel::<AudioActorMsg>(32);
 
@@ -340,6 +432,8 @@ pub async fn broadcast_loop() -> Result<(), error::Error> {
         SampleFormat::F32 => device.build_input_stream(
             &config.clone().into(),
             move |data: &[f32], _info: &InputCallbackInfo| {
+                let input_stream_span = tracing::info_span!("CPAL input stream callback");
+                let _guard = input_stream_span.enter();
                 let mut dropped = 0;
                 for sample in data {
                     match pcm_buf_prod.push(*sample) {
@@ -349,13 +443,26 @@ pub async fn broadcast_loop() -> Result<(), error::Error> {
                         }
                     };
                 }
-                // println!("dropped {} samples", dropped);
+
+                let rms = if data.is_empty() {
+                    0.0
+                } else {
+                    let sum_squares = data.iter().map(|s| s * s).sum::<f32>();
+                    (sum_squares / data.len() as f32).sqrt()
+                };
+                tracing::info!("input rms: {rms}");
+
+                tracing::info!(dropped_samples = %dropped, num_samples = %data.len(), "Processed PCM buffer");
 
                 // TODO: Only notify when we have pushed enough framed to build one Opus frame
                 // println!("sending notification to encoder");
                 notification_sender.notify_one();
             },
-            |e| panic!("input stream error : {:?}", e),
+            move |e| {
+                let span = tracing::info_span!("CPAL input stream error");
+                let _guard = span.enter();
+                tracing::error!(error = ?e, "CPAL input stream callback error");
+            },
             None,
         )?,
         _ => panic!("unsupported sample format"),
@@ -380,11 +487,13 @@ pub async fn broadcast_loop() -> Result<(), error::Error> {
         .spawn();
 
     let audio_encoding_params = AudioEncodingParams {
+        sample_format: config.sample_format().try_into()?,
         sample_rate: config.sample_rate(),
         channels: config.channels(),
         opus_frame_len: Duration::from_millis(OPUS_FRAME_LEN as u64),
     };
-    let mut network_actor = network::NetworkActor::new(network_actor_rx, audio_encoding_params.clone());
+    let mut network_actor =
+        network::NetworkActor::new(network_actor_rx, audio_encoding_params.clone());
 
     // Spawn a tokio task to process the network actor inbox
     tokio::spawn(async move {
@@ -396,8 +505,13 @@ pub async fn broadcast_loop() -> Result<(), error::Error> {
     // Spawn a task to encode frames from the shared ring buffer
     let tx = network_actor_tx.clone();
     let opus_encode_handle = tokio::spawn(async move {
-        audio_actor::encode_opus_frames(pcm_buf_cons, tx, notification_listener, &audio_encoding_params)
-            .await?;
+        audio_actor::encode_opus_frames(
+            pcm_buf_cons,
+            tx,
+            notification_listener,
+            &audio_encoding_params,
+        )
+        .await?;
 
         Ok::<(), error::Error>(())
     });

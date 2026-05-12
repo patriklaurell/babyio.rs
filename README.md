@@ -1,0 +1,1 @@
+Using a `AudioActorMsg::RawPCM(Vec<f32>)` filled up the tokio channel because the CPAL callback runs on a high priority audio thread. Switched to shared ring buffer instead
